@@ -188,6 +188,65 @@ impl CancelHandle {
     }
 }
 
+/// A continuous IQ stream that does not borrow the device.
+///
+/// Created by [`crate::RtlSdr::sample_reader`]. It can be read on one thread while the device
+/// is controlled from another: the transfers go on during a change. The samples of the
+/// transfers in flight at that time are from before or during the change; dropping them is up
+/// to the caller. Dropping the reader ends the stream.
+pub struct SampleReader {
+    endpoint: Endpoint<Bulk, In>,
+    /// The transfer read last; it is submitted again by the next read.
+    last: Option<Buffer>,
+}
+
+impl SampleReader {
+    pub(crate) fn start(
+        mut endpoint: Endpoint<Bulk, In>,
+        buf_num: usize,
+        buf_len: usize,
+    ) -> Result<Self> {
+        let (buf_num, buf_len) = normalize_buffer_config(buf_num, buf_len)?;
+        for _ in 0..buf_num {
+            endpoint.submit(Buffer::new(buf_len));
+        }
+        Ok(Self {
+            endpoint,
+            last: None,
+        })
+    }
+
+    /// The samples of the next transfer, or `None` if none completes within `timeout`.
+    ///
+    /// After an error the stream has ended; every further call fails.
+    pub fn read(&mut self, timeout: Duration) -> Result<Option<&[u8]>> {
+        if let Some(buffer) = self.last.take() {
+            self.endpoint.submit(buffer);
+        }
+        if self.endpoint.pending() == 0 {
+            return Err(control_error("the sample stream has ended"));
+        }
+        let Some(completion) = self.endpoint.wait_next_complete(timeout) else {
+            return Ok(None);
+        };
+        if let Err(error) = completion.status {
+            self.endpoint.cancel_all();
+            drain(&mut self.endpoint);
+            return Err(RtlsdrError::from_usb_transfer(error));
+        }
+        let len = completion.actual_len;
+        let buffer = self.last.insert(completion.buffer);
+        Ok(Some(&buffer[..len]))
+    }
+}
+
+impl Drop for SampleReader {
+    fn drop(&mut self) {
+        self.endpoint.cancel_all();
+        drain(&mut self.endpoint);
+    }
+}
+
 pub(crate) fn read_async_blocking<F>(
     endpoint: &mut Endpoint<Bulk, In>,
     buf_num: usize,

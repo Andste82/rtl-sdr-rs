@@ -13,6 +13,7 @@ mod tuners;
 
 pub use async_read::{
     AsyncReadConfigChange, AsyncReadControlHandle, AsyncReadEvent, AsyncReadHandle, CancelHandle,
+    SampleReader,
 };
 use device::Device;
 pub use device::{UsbDeviceSignature, KNOWN_DEVICES};
@@ -198,6 +199,16 @@ impl RtlSdr {
         F: FnMut(&[u8]),
     {
         self.sdr.read_async(buf_num, buf_len, cancel, callback)
+    }
+
+    /// Starts an IQ stream that is read independently of the device.
+    ///
+    /// Unlike with [`Self::into_async_reader`] the device stays with the caller, and changing
+    /// it does not interrupt the transfers. Call [`Self::reset_buffer`] first. Zero for
+    /// `buf_num` or `buf_len` selects the corresponding crate default; nonzero buffer lengths
+    /// must be multiples of 512 bytes. Only one stream can run at a time.
+    pub fn sample_reader(&self, buf_num: usize, buf_len: usize) -> Result<SampleReader> {
+        SampleReader::start(self.sdr.async_endpoint()?, buf_num, buf_len)
     }
 
     /// Starts an owned IQ stream with a cloneable live-control handle.
