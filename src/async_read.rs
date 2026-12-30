@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use nusb::transfer::{Buffer, Bulk, In, TransferError};
-use nusb::Endpoint;
+use nusb::{Endpoint, MaybeFuture};
 
 use crate::error::{Result, RtlsdrError};
 use crate::{RtlSdr, TunerGain, DEFAULT_ASYNC_BUF_NUMBER, DEFAULT_BUF_LENGTH};
@@ -207,6 +207,12 @@ impl SampleReader {
         buf_len: usize,
     ) -> Result<Self> {
         let (buf_num, buf_len) = normalize_buffer_config(buf_num, buf_len)?;
+        // Transfers of an earlier stream that were cancelled can leave host and device with
+        // different data toggles; no samples would arrive then.
+        endpoint
+            .clear_halt()
+            .wait()
+            .map_err(RtlsdrError::from_usb)?;
         for _ in 0..buf_num {
             endpoint.submit(Buffer::new(buf_len));
         }
