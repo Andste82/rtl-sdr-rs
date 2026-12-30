@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::device::mock_device_handle::MockDeviceHandle;
 use crate::device::{Device, EEPROM_SIZE};
+use crate::error::RtlsdrError;
 use crate::rtlsdr::RtlSdr;
-use crate::{DeviceId, DirectSampleMode, TunerId};
+use crate::tuners::r82xx::R82xx;
+use crate::tuners::Tuner;
+use crate::{BlogModel, DeviceId, DirectSampleMode, TunerId};
 
 use super::{BLOCK_IIC, BLOCK_SYS, CTRL_IN, CTRL_OUT, CTRL_TIMEOUT, EEPROM_ADDR, GPO};
 
@@ -491,4 +494,92 @@ fn test_reset_freq_correction_after_sample_rate_change() {
 
     sdr.set_freq_correction(0).unwrap();
     assert_eq!(read_if(&demod), initial);
+}
+
+/// The registers of an R820T behind a mocked device.
+#[derive(Default)]
+struct TunerChip {
+    regs: HashMap<u8, u8>,
+    writes: Vec<u8>,
+    /// The next write to this register fails and does not reach the chip.
+    fail: Option<u8>,
+}
+
+fn r820t_with_chip() -> (R82xx, Device, Arc<Mutex<TunerChip>>) {
+    let chip = Arc::new(Mutex::new(TunerChip::default()));
+    let written = Arc::clone(&chip);
+    let mut handle = MockDeviceHandle::new();
+    handle
+        .expect_write_control()
+        .returning(move |_, _, _, _, buf, _| {
+            // A register address alone starts a read.
+            if let [reg, values @ ..] = buf {
+                let mut chip = written.lock().unwrap();
+                if !values.is_empty() && chip.fail == Some(*reg) {
+                    chip.fail = None;
+                    return Err(RtlsdrError::RtlsdrErr("write failed".to_string()));
+                }
+                for (i, value) in values.iter().enumerate() {
+                    chip.regs.insert(reg + i as u8, *value);
+                    chip.writes.push(reg + i as u8);
+                }
+            }
+            Ok(buf.len())
+        });
+    handle
+        .expect_read_control()
+        .returning(|_, _, _, _, buf, _| {
+            // Bits arrive reversed: the PLL is locked (0x40), the VCO fine tune is 2 (0x20).
+            for (i, byte) in buf.iter_mut().enumerate() {
+                *byte = match i {
+                    2 => 0x02,
+                    4 => 0x04,
+                    _ => 0,
+                };
+            }
+            Ok(buf.len())
+        });
+    let mut tuner = R82xx::new_r820t(BlogModel::None);
+    tuner.set_xtal_freq(28_800_000).unwrap();
+    (tuner, Device { handle }, chip)
+}
+
+#[test]
+fn test_retune_skips_registers_that_do_not_change() {
+    let (mut tuner, device, chip) = r820t_with_chip();
+    tuner.set_freq(&device, 100_000_000).unwrap();
+    let first = std::mem::take(&mut chip.lock().unwrap().writes);
+    // Nothing is known about the chip yet, so every register is written.
+    for reg in [0x08, 0x09, 0x10, 0x12, 0x14, 0x15, 0x16, 0x17, 0x1a, 0x1b] {
+        assert!(first.contains(&reg), "{reg:#x} was not written");
+    }
+
+    tuner.set_freq(&device, 101_900_000).unwrap();
+    let second = std::mem::take(&mut chip.lock().unwrap().writes);
+    assert!(second.len() < first.len(), "{second:x?}");
+    for reg in [0x08, 0x09, 0x12, 0x17] {
+        assert!(!second.contains(&reg), "{reg:#x} was written again");
+    }
+
+    // The chip ends up as if it had been tuned there directly, also in another band.
+    for freq in [101_900_000, 433_000_000, 868_000_000, 30_000_000] {
+        tuner.set_freq(&device, freq).unwrap();
+        let (mut direct, direct_device, expected) = r820t_with_chip();
+        direct.set_freq(&direct_device, freq).unwrap();
+        assert_eq!(chip.lock().unwrap().regs, expected.lock().unwrap().regs);
+    }
+}
+
+#[test]
+fn test_failed_register_write_is_repeated() {
+    let (mut tuner, device, chip) = r820t_with_chip();
+    tuner.set_freq(&device, 100_000_000).unwrap();
+    // 0x1a differs in this band; the write fails after the value was cached.
+    chip.lock().unwrap().fail = Some(0x1a);
+    assert!(tuner.set_freq(&device, 868_000_000).is_err());
+    tuner.set_freq(&device, 868_000_000).unwrap();
+
+    let (mut direct, direct_device, expected) = r820t_with_chip();
+    direct.set_freq(&direct_device, 868_000_000).unwrap();
+    assert_eq!(chip.lock().unwrap().regs, expected.lock().unwrap().regs);
 }

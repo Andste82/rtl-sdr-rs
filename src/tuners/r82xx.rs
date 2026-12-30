@@ -368,6 +368,8 @@ fn vco_power_ref(chip: R82xxChip, blog: BlogModel) -> u8 {
 pub struct R82xx {
     pub info: TunerInfo,
     regs: [u8; NUM_CACHE_REGS],
+    /// Whether the cached value of a register is known to be in the chip.
+    reg_written: [bool; NUM_CACHE_REGS],
     int_freq: u32,
     xtal_cap_sel: XtalCapValue,
     xtal: u32,
@@ -413,6 +415,7 @@ impl R82xx {
         R82xx {
             info,
             regs: REG_INIT,
+            reg_written: [false; NUM_CACHE_REGS],
             int_freq: 0,
             xtal_cap_sel: XtalCapValue::XtalLowCap30p,
             xtal: 0,
@@ -1083,6 +1086,7 @@ impl R82xx {
 
         // Initialize register cache
         self.regs.copy_from_slice(&REG_INIT[0..NUM_CACHE_REGS]);
+        self.reg_written.fill(false);
 
         // Init Flag & Xtal_check Result (inits VGA gain, needed?)
         self.write_reg_mask(handle, 0x0c, 0x00, 0x0f)?;
@@ -1163,6 +1167,7 @@ impl R82xx {
 
         // Initialize register cache
         self.regs.copy_from_slice(&REG_INIT);
+        self.reg_written.fill(false);
 
         // cap 30pF & Drive Low
         self.write_reg_mask(handle, 0x10, 0x0b, 0x0b)?;
@@ -1191,12 +1196,16 @@ impl R82xx {
         ))
     }
 
-    /// Write register with bit-masked data
+    /// Write register with bit-masked data. Nothing is sent if the chip already has the value:
+    /// every write is a USB control transfer, and most of them repeat on every retune.
     fn write_reg_mask(&mut self, handle: &Device, reg: usize, val: u8, bit_mask: u8) -> Result<()> {
         let rc = self.read_cache_reg(reg);
         // Compute the desired register value: (rc & !mask) gets the unmasked bits and leaves the masked as 0,
         // and (val & mask) gets just the masked bits we want to set. Or together to get the desired register.
         let applied: u8 = (rc & !bit_mask) | (val & bit_mask);
+        if applied == rc && self.reg_written[reg - RW_REG_START] {
+            return Ok(());
+        }
         self.write_regs(handle, reg, &[applied])
     }
 
@@ -1213,8 +1222,10 @@ impl R82xx {
 
     /// Write data to device registers (r82xx_write)
     fn write_regs(&mut self, handle: &Device, reg: usize, val: &[u8]) -> Result<()> {
-        // Store write in local cache
+        // Store write in local cache. Until all of it is sent, the chip may have other values.
         self.reg_cache_store(reg, val);
+        let written = reg - RW_REG_START..reg - RW_REG_START + val.len();
+        self.reg_written[written.clone()].fill(false);
 
         // Use I2C to write to device in chunks of MAX_I2C_MSG_LEN
         let mut len = val.len();
@@ -1238,6 +1249,7 @@ impl R82xx {
                 break;
             }
         }
+        self.reg_written[written].fill(true);
         Ok(())
     }
 
